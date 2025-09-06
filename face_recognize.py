@@ -12,8 +12,16 @@ def load_card(path, size=(250, 350)):
         return None
     return cv2.resize(img, size)
 
-match_card = load_card("found.png")       # known face
+match_card = load_card("found.png")         # known face
 no_match_card = load_card("not_found.png")  # unknown face
+
+# Fallback placeholders if cards missing
+if match_card is None:
+    match_card = np.full((350, 250, 3), (0, 200, 0), dtype=np.uint8)
+    cv2.putText(match_card, "MATCH", (10, 180), cv2.FONT_HERSHEY_SIMPLEX, 2, (255, 255, 255), 3)
+if no_match_card is None:
+    no_match_card = np.full((350, 250, 3), (0, 0, 255), dtype=np.uint8)
+    cv2.putText(no_match_card, "NO MATCH", (5, 180), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (255, 255, 255), 3)
 
 # ---------- SMOOTHING SETUP ----------
 SMOOTH_WINDOW = 5
@@ -21,7 +29,7 @@ history = deque(maxlen=SMOOTH_WINDOW)  # for label smoothing only
 
 # ---------- CONFIG ----------
 DATASET_PATH = "./data/"
-DETECTION_MODEL = "cnn"  # "hog" is faster; "cnn" is more robust to angle/pose
+DETECTION_MODEL = "cnn"  # "hog" is faster; "cnn" more robust to angles
 BASE_THRESHOLD_MULTIPLIER = 1.5
 AUG_ROT_ANGLES = [-15, 15]
 # ----------------------------
@@ -56,7 +64,6 @@ for fn in os.listdir(DATASET_PATH):
         rgb = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2RGB)
         for variant in augment_face_crop(rgb):
             h, w = variant.shape[:2]
-            # encode with explicit location since variant is a tight crop
             encs = face_recognition.face_encodings(variant, [(0, w, h, 0)])
             if encs:
                 per_person_embs.append(encs[0])
@@ -112,6 +119,8 @@ if not cap.isOpened():
 
 print("Starting live recognition. Press 'q' to quit.")
 
+last_raw_name = "Unknown"
+
 while True:
     ret, frame = cap.read()
     if not ret:
@@ -120,32 +129,30 @@ while True:
     rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
     locations = face_recognition.face_locations(rgb_frame, model=DETECTION_MODEL)
 
+    raw_name_for_card = None
     face_present = False
+
     if locations:
         encodings = face_recognition.face_encodings(rgb_frame, locations)
         for (top, right, bottom, left), face_encoding in zip(locations, encodings):
             face_present = True
             name, dist, thresh = recognize(face_encoding)
 
-            # smoothing only for label
+            # smoothing for display label
             history.append(name)
             smoothed_name = max(set(history), key=history.count)
 
-            # decide card based on raw name (instant)
-            if name != "Unknown":
-                display_card = match_card
+            # keep last raw name for card when no detection
+            raw_name_for_card = name
+            last_raw_name = name
+
+            # debug
+            if dist is not None and thresh is not None:
+                print(f"[DEBUG] raw='{name}' smoothed='{smoothed_name}' dist={dist:.3f} thresh={thresh:.3f}")
             else:
-                display_card = no_match_card
+                print(f"[DEBUG] raw='{name}' smoothed='{smoothed_name}' dist={dist} thresh={thresh}")
 
-            if display_card is not None:
-                cv2.imshow("RESULT CARD", display_card)
-            else:
-                cv2.destroyWindow("RESULT CARD")
-
-            # debug output
-            print(f"[DEBUG] raw='{name}' smoothed='{smoothed_name}' dist={dist:.3f} thresh={thresh:.3f}")
-
-            # label and box
+            # draw face rectangle + label
             label = smoothed_name
             if dist is not None and thresh is not None:
                 label += f" {dist:.2f}/{thresh:.2f}"
@@ -157,31 +164,24 @@ while True:
             cv2.putText(frame, label, (left, top - 10),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 255, 255), 2)
 
-    # if no face, hide result card
-    if not face_present:
-        cv2.destroyWindow("RESULT CARD")
-
-        # decide card based on raw name (instant)
-    if name != "Unknown" and match_card is not None:
+    # choose card: prefer current raw if face present else fallback to last seen
+    card_name = raw_name_for_card if face_present and raw_name_for_card is not None else last_raw_name
+    if card_name != "Unknown":
         display_card = match_card
     else:
         display_card = no_match_card
 
-    # resize card to match the frame height, keep aspect ratio
+    # compose side panel
+    h_frame, _ = frame.shape[:2]
     if display_card is not None:
-        h_frame, w_frame = frame.shape[:2]
         card_h, card_w = display_card.shape[:2]
         scale = h_frame / card_h
         new_w = int(card_w * scale)
         resized_card = cv2.resize(display_card, (new_w, h_frame))
     else:
-        # fallback blank panel
-        h_frame, w_frame = frame.shape[:2]
         resized_card = np.zeros((h_frame, 250, 3), dtype=np.uint8)
 
-    # Compose side-by-side: camera feed left, card right
     composite = np.hstack([frame, resized_card])
-
     cv2.imshow("Face Recognition", composite)
 
     if cv2.waitKey(1) & 0xFF == ord("q"):
